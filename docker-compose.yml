@@ -1,0 +1,17 @@
+services:
+  log-fanout:
+    build: .
+    image: gateway-log-fanout:latest
+    container_name: gateway-log-fanout
+    ports:
+      - "8000:8000"
+    environment:
+      # 每路在内存里最多保留的未读记录条数 N（可被上传参数 max_memory 覆盖）
+      DEFAULT_MAX_MEMORY: "1000"
+      MAX_BATCH: "500"
+      MAX_WAIT_SECONDS: "30"
+      LOGS_DATA_DIR: "/data"
+    volumes:
+      # 上传的 gzip 与各路独占的磁盘暂存文件都落在这里
+      - ./runtime:/data
+    restart: unless-stopped
