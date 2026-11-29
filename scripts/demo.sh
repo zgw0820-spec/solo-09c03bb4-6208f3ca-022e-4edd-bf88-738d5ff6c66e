@@ -73,8 +73,54 @@ curl -sS "$BASE/jobs/$JOB2_ID/streams/five_xx?max_records=100&wait_seconds=2" | 
   '{stream, count, finished, ids: [.records[].request_id]}'
 
 echo
-echo "== 7) 查看任务状态并清理 =="
+echo "== 7) 并发复盘：开启 enable_replay，上传带 UTC 结束时间戳的日志 =="
+REPLAY_LOG="$TMP/replay.ndjson.gz"
+python3 - "$REPLAY_LOG" <<'PY'
+import gzip, json, sys
+# 区间（故意乱序）：[100,600) [200,700) [650,800) [0,250)
+# 峰值并发 3，最早连续维持峰值的时段 [200,250)
+rows = [
+    {"request_id": "r1", "status": 200, "end_time_ms": 600, "duration_ms": 500},
+    {"request_id": "r2", "status": 503, "end_time_ms": 700, "duration_ms": 500},
+    {"request_id": "r3", "status": 200, "end_time_ms": 800, "duration_ms": 150},
+    {"request_id": "r4", "status": 500, "end_time_ms": 250, "duration_ms": 250},
+]
+with gzip.open(sys.argv[1], "wt", encoding="utf-8") as fh:
+    for rec in rows:
+        fh.write(json.dumps(rec) + "\n")
+print("wrote", sys.argv[1])
+PY
+JOB3=$(curl -sS -X POST "$BASE/jobs" \
+  -F "file=@$REPLAY_LOG;type=application/gzip" \
+  -F "slow_threshold_ms=500" \
+  -F "max_memory=4" \
+  -F "enable_replay=true")
+JOB3_ID=$(echo "$JOB3" | jq -r .job_id)
+echo "复盘状态（计算中为 pending/processing，完成后 ready）："
+curl -sS "$BASE/jobs/$JOB3_ID/replay" | jq .
+
+echo
+echo "== 8) 复盘失败示例：存在无法还原占用区间的非空行 =="
+BAD_LOG="$TMP/bad-replay.ndjson.gz"
+python3 - "$BAD_LOG" <<'PY'
+import gzip, json, sys
+with gzip.open(sys.argv[1], "wt", encoding="utf-8") as fh:
+    fh.write(json.dumps({"request_id": "x",
+                         "end_time_ms": 100, "duration_ms": 10}) + "\n")
+    fh.write("this-line-cannot-be-restored\n")
+PY
+JOB4=$(curl -sS -X POST "$BASE/jobs" \
+  -F "file=@$BAD_LOG;type=application/gzip" \
+  -F "slow_threshold_ms=100" \
+  -F "enable_replay=true")
+JOB4_ID=$(echo "$JOB4" | jq -r .job_id)
+curl -sS "$BASE/jobs/$JOB4_ID/replay" | jq '{state, error, peak_concurrency}'
+
+echo
+echo "== 9) 查看任务状态并清理 =="
 curl -sS "$BASE/jobs/$JOB2_ID" | jq '{job_id, scan_done, lines_total, lines_invalid}'
 curl -sS -X DELETE "$BASE/jobs/$JOB_ID"   | jq .
 curl -sS -X DELETE "$BASE/jobs/$JOB2_ID" | jq .
+curl -sS -X DELETE "$BASE/jobs/$JOB3_ID" | jq .
+curl -sS -X DELETE "$BASE/jobs/$JOB4_ID" | jq .
 echo "demo finished."

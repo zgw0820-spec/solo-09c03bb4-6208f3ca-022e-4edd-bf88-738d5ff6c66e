@@ -11,6 +11,10 @@ services:
       MAX_BATCH: "500"
       MAX_WAIT_SECONDS: "30"
       LOGS_DATA_DIR: "/data"
+      # 并发复盘：每个内存排序块缓冲的事件数与外部归并的路数；
+      # 分析内存上限由 REPLAY_SORT_CHUNK 决定，不随日志行数增长。
+      REPLAY_SORT_CHUNK: "10000"
+      REPLAY_MERGE_FAN_IN: "32"
     volumes:
       # 上传的 gzip 与各路独占的磁盘暂存文件都落在这里
       - ./runtime:/data

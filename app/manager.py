@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .replay import ReplayState
 from .stream import StreamState
 
 FIVE_XX = "five_xx"
@@ -52,6 +53,7 @@ class Job:
     slow_threshold_ms: float
     max_memory: int
     streams: dict[str, StreamState]
+    replay: Optional[ReplayState] = None
     _thread: threading.Thread | None = field(default=None, repr=False)
 
     # Scanner accounting
@@ -70,14 +72,23 @@ class Job:
     # Single-pass scanner
     # ------------------------------------------------------------------ #
     def _scan(self) -> None:
+        decompression_failed = False
         try:
             # gzip.open handles decompression while we iterate the text
-            # lines: the underlying file is opened exactly once.
+            # lines: the underlying file is opened exactly once.  The two
+            # existing streams and the optional replay analysis all share
+            # this single decompression pass.
             with gzip.open(self.gzip_path, "rt", encoding="utf-8") as fh:
                 for line_no, line in enumerate(fh, start=1):
                     line = line.strip()
                     if not line:
                         continue
+                    if self.replay is not None:
+                        # Replay mode is strict: every non-empty line must
+                        # restore to an occupancy interval; a bad line marks
+                        # the replay failed but does not interrupt this shared
+                        # scan (the two streams keep tolerating bad lines).
+                        self.replay.observe_line(line_no, line)
                     with self._lock:
                         self.lines_total += 1
                     try:
@@ -104,11 +115,20 @@ class Job:
                     if duration >= self.slow_threshold_ms:
                         self.streams[SLOW].publish(normalized)
         except (OSError, EOFError, gzip.BadGzipFile) as exc:
+            decompression_failed = True
             with self._lock:
                 self.error = ScanError(f"decompression failed: {exc}")
+            if self.replay is not None:
+                self.replay.scan_failed(
+                    f"decompression failed: {exc}"
+                )
         finally:
             for stream in self.streams.values():
                 stream.finish()
+            if self.replay is not None and not decompression_failed:
+                # On decompression failure the replay already recorded the
+                # reason via scan_failed(); do not overwrite it.
+                self.replay.scan_complete()
 
     @staticmethod
     def _normalize(record: dict[str, Any], line_no: int):
@@ -139,7 +159,7 @@ class Job:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            snap = {
                 "job_id": self.job_id,
                 "slow_threshold_ms": self.slow_threshold_ms,
                 "max_memory": self.max_memory,
@@ -154,6 +174,11 @@ class Job:
                     name: stream.stats() for name, stream in self.streams.items()
                 },
             }
+        if self.replay is not None:
+            snap["replay"] = self.replay.snapshot()
+        else:
+            snap["replay"] = {"enabled": False}
+        return snap
 
 
 class JobManager:
@@ -175,6 +200,7 @@ class JobManager:
         payload: bytes,
         slow_threshold_ms: float,
         max_memory: Optional[int] = None,
+        enable_replay: bool = False,
     ) -> Job:
         if not payload.startswith(GZIP_MAGIC):
             raise ValueError("uploaded file is not gzip (missing 1f 8b magic)")
@@ -188,6 +214,7 @@ class JobManager:
         job_dir = os.path.join(self.data_dir, job_id)
         spill_dir = os.path.join(job_dir, "spill")
         os.makedirs(spill_dir, exist_ok=True)
+        replay_dir = os.path.join(job_dir, "replay")
 
         gzip_path = os.path.join(job_dir, "input.ndjson.gz")
         with open(gzip_path, "wb") as fh:
@@ -197,6 +224,7 @@ class JobManager:
             name: StreamState(name=name, spill_dir=spill_dir, max_memory=limit)
             for name in STREAM_NAMES
         }
+        replay = ReplayState(replay_dir=replay_dir) if enable_replay else None
         job = Job(
             job_id=job_id,
             gzip_path=gzip_path,
@@ -204,6 +232,7 @@ class JobManager:
             slow_threshold_ms=float(slow_threshold_ms),
             max_memory=limit,
             streams=streams,
+            replay=replay,
         )
         with self._guard:
             self._jobs[job_id] = job
@@ -227,6 +256,9 @@ class JobManager:
             return
         for stream in job.streams.values():
             stream.cancel()
+        if job.replay is not None:
+            job.replay.cancel()
+            job.replay.join(timeout=5)
         job.join(timeout=5)
         _remove_tree(os.path.join(self.data_dir, job_id))
 

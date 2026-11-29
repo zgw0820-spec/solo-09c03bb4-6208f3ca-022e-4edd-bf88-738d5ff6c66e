@@ -8,6 +8,7 @@ GET    /jobs/{job_id}                job + per-stream status
 GET    /jobs/{job_id}/streams/{name} long-poll one batch (at-most-once delivery)
 POST   /jobs/{job_id}/streams/{name}/stop    detach: unblock reads, keep backlog
 POST   /jobs/{job_id}/streams/{name}/cancel  destroy: delete private spill, stop
+GET    /jobs/{job_id}/replay         concurrency replay report/status
 DELETE /jobs/{job_id}                remove the whole job and all its files
 GET    /healthz
 """
@@ -53,6 +54,10 @@ async def create_job(
     max_memory: Optional[int] = Form(
         None, description="每路内存最多保留的未读记录条数 N，默认取服务配置"
     ),
+    enable_replay: bool = Form(
+        False,
+        description="是否开启并发复盘；开启后每行须含 UTC 结束时间戳与正整数耗时（毫秒）",
+    ),
 ):
     payload = await file.read()
     try:
@@ -60,6 +65,7 @@ async def create_job(
             payload=payload,
             slow_threshold_ms=slow_threshold_ms,
             max_memory=max_memory,
+            enable_replay=enable_replay,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -77,6 +83,27 @@ def get_job(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     return job.snapshot()
+
+
+@app.get("/jobs/{job_id}/replay")
+def get_replay(job_id: str):
+    """并发复盘结果。
+
+    状态机：``pending``（扫描中）-> ``processing``（外部排序/扫描计算中）
+    -> ``ready`` / ``failed``。两路流的读取不依赖本结果，扫描结束即可读完，
+    即使复盘仍在计算或已经失败。
+    """
+    job = manager.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job.replay is None:
+        raise HTTPException(
+            status_code=404,
+            detail="replay not enabled for this job; upload again with "
+            "enable_replay=true",
+        )
+    return {"job_id": job_id, "scan_done": job.is_scan_done(),
+            **job.replay.snapshot()}
 
 
 @app.get("/jobs/{job_id}/streams/{stream_name}")
